@@ -1,0 +1,195 @@
+name: Build GM1 Storm Clouds
+
+on:
+  push:
+    paths:
+      - "*.zip"
+      - "**/*.zip"
+      - ".github/workflows/main.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Unpack, fix and compile GM1 Storm Clouds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      # 1. Download repository
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # 2. Install Java 21 WITHOUT Gradle cache.
+      # Gradle files are inside ZIP and do not exist yet.
+      - name: Install Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # 3. Find and unpack source archive
+      - name: Find and unpack GM1 source ZIP
+        id: unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_PATH="$(find "$GITHUB_WORKSPACE" \
+            -maxdepth 3 \
+            -type f \
+            -iname 'GM1StormClouds-1.21.1-source.zip' \
+            -not -path '*/.git/*' \
+            -print -quit)"
+
+          if [[ -z "$ZIP_PATH" ]]; then
+            echo "::error::GM1StormClouds-1.21.1-source.zip not found."
+            exit 1
+          fi
+
+          echo "Source archive: $ZIP_PATH"
+
+          SOURCE_DIR="$GITHUB_WORKSPACE/_gm1_source"
+
+          rm -rf "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR"
+
+          unzip -q "$ZIP_PATH" -d "$SOURCE_DIR"
+
+          BUILD_FILE="$(find "$SOURCE_DIR" \
+            -type f \
+            \( -name 'build.gradle' -o -name 'build.gradle.kts' \) \
+            -not -path '*/.gradle/*' \
+            -print -quit)"
+
+          if [[ -z "$BUILD_FILE" ]]; then
+            echo "::error::build.gradle was not found inside the ZIP."
+
+            find "$SOURCE_DIR" -maxdepth 5 -type f | head -100
+
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$BUILD_FILE")"
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          echo "Gradle project found: $PROJECT_DIR"
+
+      # 4. Automatically fix Minecraft 1.21.1 Uniform import
+      - name: Fix Uniform import
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.unpack.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          FILE="$PROJECT_DIR/src/main/java/dev/stormchaser/gm1storm/client/StormRenderer.java"
+
+          if [[ ! -f "$FILE" ]]; then
+            echo "::error::StormRenderer.java not found."
+            exit 1
+          fi
+
+          python3 - "$FILE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+
+          old = "import net.minecraft.client.renderer.Uniform;"
+          new = "import com.mojang.blaze3d.shaders.Uniform;"
+
+          if old in source:
+              source = source.replace(old, new)
+              path.write_text(source, encoding="utf-8")
+              print("FIXED: Uniform import replaced.")
+          elif new in source:
+              print("OK: Uniform import already corrected.")
+          else:
+              raise SystemExit(
+                  "ERROR: Neither old nor expected Uniform import was found."
+              )
+
+          print("Verified Uniform import:")
+          for line in source.splitlines():
+              if "import" in line and "Uniform" in line:
+                  print(line)
+          PY
+
+      # 5. Install Gradle AFTER ZIP extraction
+      - name: Install Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.10.2"
+
+      # 6. Compile mod
+      - name: Compile GM1 Storm Clouds
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          java -version
+          gradle --version
+
+          gradle --no-daemon --stacktrace clean build
+
+      # 7. Collect compiled JAR
+      - name: Collect compiled JAR
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.unpack.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          LIBS_DIR="$PROJECT_DIR/build/libs"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+
+          if [[ ! -d "$LIBS_DIR" ]]; then
+            echo "::error::build/libs directory not found."
+            exit 1
+          fi
+
+          mkdir -p "$DIST_DIR"
+
+          found=0
+
+          while IFS= read -r -d '' jar; do
+            name="$(basename "$jar")"
+
+            case "$name" in
+              *-sources.jar|*-javadoc.jar|*-dev.jar)
+                continue
+                ;;
+            esac
+
+            cp "$jar" "$DIST_DIR/"
+            echo "Collected: $name"
+
+            found=1
+
+          done < <(
+            find "$LIBS_DIR" -maxdepth 1 \
+              -type f -name '*.jar' -print0
+          )
+
+          if [[ "$found" -ne 1 ]]; then
+            echo "::error::No distributable JAR found."
+            exit 1
+          fi
+
+          echo "JAR files ready:"
+          ls -lh "$DIST_DIR"
+
+      # 8. Upload final mod
+      - name: Upload GM1 Storm Clouds JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: GM1StormClouds-1.21.1
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 14
